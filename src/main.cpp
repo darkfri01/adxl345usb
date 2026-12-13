@@ -169,7 +169,6 @@ static void formatLine(char *out, size_t size, uint32_t t_us, int16_t x, int16_t
 
 /* ---------------- USB command parser ----------------- */
 String cmd;
-String txBatch;                           // samples waiting to be sent
 volatile uint32_t t0_us;                 // reset when rate changes
 
 void handleCommand() {
@@ -180,7 +179,6 @@ void handleCommand() {
         if (f >= 1 && f <= 3200) {
             sample_us = 1'000'000UL / f;
             t0_us = micros();                  // start time at 0 again
-            txBatch = "";                      // drop samples from the old block
 #ifdef DUAL_SPI
             Serial.println("time,x0,y0,z0,x1,y1,z1");
 #else
@@ -264,12 +262,8 @@ void loop() {
         char line[64];
         formatLine(line, sizeof(line), now - t0_us, rx, ry, rz);
 
-        // group several samples into one USB write
-        txBatch += line;
-        if (txBatch.length() >= 512) {
-            Serial.write((const uint8_t*)txBatch.c_str(), txBatch.length());
-            txBatch = "";
-        }
+        // one write per complete line, no batching
+        Serial.write((const uint8_t*)line, strlen(line));
 #endif
     }
 }
