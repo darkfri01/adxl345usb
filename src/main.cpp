@@ -155,6 +155,7 @@ void setupADXL(uint8_t bw_rate_code = 0x0A) { // 0x0A = 100 Hz placeholder
 
 /* ---------------- USB command parser ----------------- */
 String cmd;
+String txBatch;                           // samples waiting to be sent
 volatile uint32_t t0_us;                 // reset when rate changes
 
 void handleCommand() {
@@ -165,6 +166,7 @@ void handleCommand() {
         if (f >= 1 && f <= 3200) {
             sample_us = 1'000'000UL / f;
             t0_us = micros();                  // start time at 0 again
+            txBatch = "";                      // drop samples from the old block
 #ifdef DUAL_SPI
             Serial.println("time,x0,y0,z0,x1,y1,z1");
 #else
@@ -250,9 +252,13 @@ void loop() {
         float z = rz * ACC_CONV;
         float t = (now - t0_us) * 1e-6f;
 
-        // one USB write per sample instead of eight
+        // group several samples into one USB write
         String line = String(t, 6) + ',' + String(x, 6) + ',' + String(y, 6) + ',' + String(z, 6) + '\n';
-        Serial.write((const uint8_t*)line.c_str(), line.length());
+        txBatch += line;
+        if (txBatch.length() >= 512) {
+            Serial.write((const uint8_t*)txBatch.c_str(), txBatch.length());
+            txBatch = "";
+        }
 #endif
     }
 }
