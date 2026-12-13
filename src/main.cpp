@@ -188,7 +188,7 @@ void setup() {
     t0_us = micros();
     Serial.println("time,x0,y0,z0,x1,y1,z1");
 #else
-    setupADXL();
+    setupADXL(0x0D);   // sensor output rate: 800 Hz
     t0_us = micros();
     Serial.println("time,x,y,z");
 #endif
@@ -208,6 +208,8 @@ void loop() {
     uint32_t now = micros();
     if ((int32_t)(now - next_us) >= 0) {
         next_us += sample_us;
+        // drop the backlog if we fall more than 100 ms behind
+        if ((int32_t)(now - next_us) > 100000) next_us = now + sample_us;
 
 #ifdef DUAL_SPI
         uint8_t raw0[6], raw1[6];
@@ -248,10 +250,9 @@ void loop() {
         float z = rz * ACC_CONV;
         float t = (now - t0_us) * 1e-6f;
 
-        Serial.print(t, 6);  Serial.print(',');
-        Serial.print(x, 6);  Serial.print(',');
-        Serial.print(y, 6);  Serial.print(',');
-        Serial.println(z, 6);
+        // one USB write per sample instead of eight
+        String line = String(t, 6) + ',' + String(x, 6) + ',' + String(y, 6) + ',' + String(z, 6) + '\n';
+        Serial.write((const uint8_t*)line.c_str(), line.length());
 #endif
     }
 }
