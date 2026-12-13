@@ -153,6 +153,20 @@ void setupADXL(uint8_t bw_rate_code = 0x0A) { // 0x0A = 100 Hz placeholder
 }
 #endif
 
+/* Integer-only CSV formatting: float-to-text is slow on the RP2040.
+   1 LSB = 1/256 g, so micro-g = raw * 15625 / 4. */
+static void formatLine(char *out, size_t size, uint32_t t_us, int16_t x, int16_t y, int16_t z) {
+    long u[3] = { x * 15625L / 4, y * 15625L / 4, z * 15625L / 4 };
+    int n = snprintf(out, size, "%lu.%06lu", (unsigned long)(t_us / 1000000UL),
+                     (unsigned long)(t_us % 1000000UL));
+    for (int i = 0; i < 3; ++i) {
+        long a = u[i] < 0 ? -u[i] : u[i];
+        n += snprintf(out + n, size - n, ",%s%ld.%06ld", u[i] < 0 ? "-" : "",
+                      a / 1000000L, a % 1000000L);
+    }
+    snprintf(out + n, size - n, "\n");
+}
+
 /* ---------------- USB command parser ----------------- */
 String cmd;
 String txBatch;                           // samples waiting to be sent
@@ -247,13 +261,10 @@ void loop() {
         int16_t ry = (raw[3] << 8) | raw[2];
         int16_t rz = (raw[5] << 8) | raw[4];
 
-        float x = rx * ACC_CONV;
-        float y = ry * ACC_CONV;
-        float z = rz * ACC_CONV;
-        float t = (now - t0_us) * 1e-6f;
+        char line[64];
+        formatLine(line, sizeof(line), now - t0_us, rx, ry, rz);
 
         // group several samples into one USB write
-        String line = String(t, 6) + ',' + String(x, 6) + ',' + String(y, 6) + ',' + String(z, 6) + '\n';
         txBatch += line;
         if (txBatch.length() >= 512) {
             Serial.write((const uint8_t*)txBatch.c_str(), txBatch.length());
