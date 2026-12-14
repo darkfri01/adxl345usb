@@ -153,19 +153,61 @@ void setupADXL(uint8_t bw_rate_code = 0x0A) { // 0x0A = 100 Hz placeholder
 }
 #endif
 
-/* Integer-only CSV formatting: float-to-text is slow on the RP2040.
-   1 LSB = 1/256 g, so micro-g = raw * 15625 / 4. */
-static void formatLine(char *out, size_t size, uint32_t t_us, int16_t x, int16_t y, int16_t z) {
-    long u[3] = { x * 15625L / 4, y * 15625L / 4, z * 15625L / 4 };
-    int n = snprintf(out, size, "%lu.%06lu", (unsigned long)(t_us / 1000000UL),
-                     (unsigned long)(t_us % 1000000UL));
-    for (int i = 0; i < 3; ++i) {
-        long a = u[i] < 0 ? -u[i] : u[i];
-        n += snprintf(out + n, size - n, ",%s%ld.%06ld", u[i] < 0 ? "-" : "",
-                      a / 1000000L, a % 1000000L);
+#ifndef DUAL_SPI
+/* Sampling runs in its own high-priority thread, so a blocked USB write
+   no longer creates holes: samples wait in a RAM buffer. */
+struct Sample { uint32_t t_us; int16_t x, y, z; };
+static mbed::CircularBuffer<Sample, 4096> ring;     // about 5 s at 800 Hz
+static mbed::Ticker ticker;
+static rtos::EventFlags tickFlags;
+static rtos::Thread sampler(osPriorityRealtime, 2048);
+
+static void onTick() { tickFlags.set(1); }
+
+static void sampleTask() {
+    while (true) {
+        tickFlags.wait_any(1);
+        uint8_t raw[6];
+        Sample s;
+        s.t_us = micros();
+        adxlReadBurst(REG_DATAX0, raw, 6);
+        s.x = (raw[1] << 8) | raw[0];
+        s.y = (raw[3] << 8) | raw[2];
+        s.z = (raw[5] << 8) | raw[4];
+        ring.push(s);
     }
-    snprintf(out + n, size - n, "\n");
 }
+
+static void startTicker() {
+    ticker.attach(onTick, std::chrono::microseconds(sample_us));
+}
+
+/* Minimal integer formatting (much faster than printf or float printing). */
+static char *putNumber(char *p, uint32_t whole, uint32_t frac) {
+    char tmp[10];
+    int n = 0;
+    do { tmp[n++] = '0' + whole % 10; whole /= 10; } while (whole);
+    while (n) *p++ = tmp[--n];
+    *p++ = '.';
+    for (int i = 5; i >= 0; --i) { p[i] = '0' + frac % 10; frac /= 10; }
+    return p + 6;
+}
+
+/* 1 LSB = 1/256 g, so micro-g = raw * 15625 / 4. */
+static size_t formatLine(char *out, const Sample &s, uint32_t t0) {
+    uint32_t t = s.t_us - t0;
+    char *p = putNumber(out, t / 1000000UL, t % 1000000UL);
+    const int16_t v[3] = { s.x, s.y, s.z };
+    for (int i = 0; i < 3; ++i) {
+        int32_t u = (int32_t)v[i] * 15625 / 4;
+        *p++ = ',';
+        if (u < 0) { *p++ = '-'; u = -u; }
+        p = putNumber(p, u / 1000000, u % 1000000);
+    }
+    *p++ = '\n';
+    return p - out;
+}
+#endif
 
 /* ---------------- USB command parser ----------------- */
 String cmd;
@@ -178,11 +220,16 @@ void handleCommand() {
         uint32_t f = cmd.substring(2).toInt();
         if (f >= 1 && f <= 3200) {
             sample_us = 1'000'000UL / f;
+#ifndef DUAL_SPI
+            ticker.detach();
+            ring.reset();                      // drop samples from the old block
+#endif
             t0_us = micros();                  // start time at 0 again
 #ifdef DUAL_SPI
             Serial.println("time,x0,y0,z0,x1,y1,z1");
 #else
             Serial.println("time,x,y,z");     // header for new block
+            startTicker();
 #endif
         }
     } else if (cmd.startsWith("H")) {
@@ -205,12 +252,16 @@ void setup() {
     setupADXL(0x0D);   // sensor output rate: 800 Hz
     t0_us = micros();
     Serial.println("time,x,y,z");
+    sampler.start(sampleTask);
+    startTicker();
 #endif
 }
 
 /* ---------------- Main loop -------------------------- */
 void loop() {
+#ifdef DUAL_SPI
     static uint32_t next_us = micros();
+#endif
 
     /* command handling */
     while (Serial.available()) {
@@ -219,13 +270,10 @@ void loop() {
     }
 
     /* sampling */
+#ifdef DUAL_SPI
     uint32_t now = micros();
     if ((int32_t)(now - next_us) >= 0) {
         next_us += sample_us;
-        // drop the backlog if we fall more than 100 ms behind
-        if ((int32_t)(now - next_us) > 100000) next_us = now + sample_us;
-
-#ifdef DUAL_SPI
         uint8_t raw0[6], raw1[6];
         adxlReadBurst(mbedSpi0, CS0_PIN, REG_DATAX0, raw0, 6);
         adxlReadBurst(mbedSpi1, CS1_PIN, REG_DATAX0, raw1, 6);
@@ -252,18 +300,13 @@ void loop() {
         Serial.print(x1, 6); Serial.print(',');
         Serial.print(y1, 6); Serial.print(',');
         Serial.println(z1, 6);
-#else
-        uint8_t raw[6];
-        adxlReadBurst(REG_DATAX0, raw, 6);
-        int16_t rx = (raw[1] << 8) | raw[0];
-        int16_t ry = (raw[3] << 8) | raw[2];
-        int16_t rz = (raw[5] << 8) | raw[4];
-
-        char line[64];
-        formatLine(line, sizeof(line), now - t0_us, rx, ry, rz);
-
-        // one write per complete line, no batching
-        Serial.write((const uint8_t*)line, strlen(line));
-#endif
     }
+#else
+    Sample sample;
+    if (ring.pop(sample)) {
+        char line[64];
+        size_t len = formatLine(line, sample, t0_us);
+        Serial.write((const uint8_t*)line, len);
+    }
+#endif
 }
