@@ -147,6 +147,8 @@ void setupADXL(uint8_t bw_rate_code = 0x0A) { // 0x0A = 100 Hz placeholder
     spiPort.frequency(SPI_SPEED);
     spiPort.format(8 /*bits*/, 3 /*mode*/);  // SPI mode 3
 
+    spiPort.write(0);                   // dummy byte, CS high: lets the bus settle
+    delay(10);
     adxlWrite(REG_DATA_FORMAT, 0x0B);   // full‑res ±16 g
     adxlWrite(REG_BW_RATE, bw_rate_code);
     adxlWrite(REG_POWER_CTL, 0x08);     // measurement mode
@@ -223,6 +225,7 @@ void handleCommand() {
 #ifndef DUAL_SPI
             ticker.detach();
             ring.reset();                      // drop samples from the old block
+            adxlWrite(REG_DATA_FORMAT, 0x0B);  // re-apply +/-16 g before each capture
 #endif
             t0_us = micros();                  // start time at 0 again
 #ifdef DUAL_SPI
